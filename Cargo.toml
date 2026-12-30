@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Procedural false-colour space nebulae, baked into a skybox on the GPU"
+license = "EUPL-1.2"
 publish = false
 
 [dependencies]

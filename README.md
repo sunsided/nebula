@@ -61,3 +61,7 @@ them with the star functions of `sky.wgsl`.
 
 `.github/workflows/pages.yml` builds and publishes each push to `main`. Set the Pages source to
 "GitHub Actions" in the repository settings first.
+
+## License
+
+[EUPL-1.2](LICENSE)
