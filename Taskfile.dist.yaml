@@ -1,0 +1,115 @@
+version: '3'
+
+vars:
+  WASM: wasm32-unknown-unknown
+
+tasks:
+  default:
+    cmds:
+      - task --list --sort=none
+    silent: true
+
+  run:
+    desc: Open the nebula window (release build)
+    cmds:
+      - cargo run --release {{.CLI_ARGS}}
+
+  dev:
+    desc: Serve the browser version at http://localhost:8080 and rebuild on changes
+    deps: [web:tools]
+    cmds:
+      - trunk serve --release {{.CLI_ARGS}}
+
+  shots:
+    desc: 'Write one PNG for each kind to shots/, e.g. task shots -- --only pillars --seeds 4'
+    cmds:
+      - cargo run --release -- shots shots {{.CLI_ARGS}}
+
+  skybox:
+    desc: 'Write six cube faces for each kind to skybox/, e.g. task skybox -- --only pillars --size 4096x4096'
+    cmds:
+      - cargo run --release -- skybox skybox {{.CLI_ARGS}}
+
+  build:
+    desc: Build the desktop app (release)
+    cmds:
+      - cargo build --release --locked
+
+  build:web:
+    desc: Build the browser version to dist/
+    deps: [web:tools]
+    cmds:
+      - trunk build --release --locked
+
+  test:
+    desc: Run the tests
+    cmds:
+      - cargo test --locked {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format the code
+    aliases: [format]
+    cmds:
+      - cargo fmt
+
+  fmt:check:
+    desc: Check the format
+    cmds:
+      - cargo fmt --check
+
+  lint:
+    desc: Run clippy for desktop and browser
+    deps: [web:target]
+    cmds:
+      - cargo clippy --all-targets --locked -- -D warnings
+      - cargo clippy --target {{.WASM}} --locked -- -D warnings
+
+  lint:fix:
+    desc: Apply clippy fixes, then format
+    aliases: [fix]
+    cmds:
+      - cargo clippy --all-targets --fix --allow-dirty --allow-staged
+      - task: fmt
+
+  docs:
+    desc: Build the docs, with private items
+    cmds:
+      - cargo doc --no-deps --document-private-items --locked {{.CLI_ARGS}}
+
+  docs:open:
+    desc: Build the docs and open them
+    cmds:
+      - task: docs
+        vars: {CLI_ARGS: --open}
+
+  check:
+    desc: Run all static checks
+    cmds:
+      - task: fmt:check
+      - task: lint
+
+  ci:
+    desc: Run the checks, the tests and the browser build
+    cmds:
+      - task: check
+      - task: test
+      - task: build:web
+
+  clean:
+    desc: Remove target/ and dist/ (keeps shots/ and skybox/)
+    cmds:
+      - cargo clean
+      - rm -rf dist
+
+  web:target:
+    internal: true
+    preconditions:
+      - sh: rustup target list --installed | grep -qx {{.WASM}}
+        msg: "{{.WASM}} not found: rustup target add {{.WASM}}"
+
+  web:tools:
+    internal: true
+    deps: [web:target]
+    preconditions:
+      - sh: command -v trunk
+        msg: "trunk not found: cargo install --locked trunk"

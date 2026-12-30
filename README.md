@@ -21,6 +21,8 @@ cargo run --release -- skybox out --only pillars --size 4096x4096
 trunk serve --release                                # browser, http://localhost:8080
 ```
 
+With [Task](https://taskfile.dev), `task` lists shortcuts for these commands and for the checks.
+
 Drag to look, scroll to zoom, double-click to go back, `Space` for a new nebula, `H` to hide the
 panel. Double-click a slider to reset it.
 
