@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Nebula</title>
+    <link rel="icon" href="data:," />
+    <link data-trunk rel="rust" data-bin="nebula" data-cargo-profile="web" data-wasm-opt="s" />
+    <style>
+      html, body { margin: 0; height: 100%; background: #05060c; overflow: hidden; }
+      canvas { outline: none; touch-action: none; width: 100%; height: 100%; display: block; }
+      #note { position: fixed; inset: 0; z-index: -1; display: grid; place-items: center;
+              color: #969ab0; font: 14px system-ui, sans-serif; }
+    </style>
+  </head>
+  <body>
+    <p id="note">Loading…</p>
+    <canvas id="nebula" tabindex="0"></canvas>
+  </body>
+</html>
