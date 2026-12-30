@@ -16,8 +16,6 @@ paint them in colour. It estimates how strongly S II, Hα and O III glow in the 
 stars, and a palette (Hubble, Webb, natural, …) maps these emission lines to colours, which is why
 switching the palette is instant.
 
-There's also an optional planet, for scale.
-
 ## Running it
 
 To open the window:
