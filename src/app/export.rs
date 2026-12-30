@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use eframe::egui::{Button, RichText, Ui};
 use eframe::egui_wgpu::RenderState;
 
-use crate::camera::Basis;
+use crate::camera::Pose;
 use crate::look::Look;
 use crate::offline::Studio;
 use crate::recipe::Recipe;
@@ -19,10 +19,10 @@ const SHOT_DIR: &str = "screenshots";
 /// What to save.
 #[derive(Clone, Copy)]
 enum Task {
-    /// The six cube faces, with this edge length.
-    Skybox(u32),
+    /// The six cube faces, with this edge length, from this position.
+    Skybox(u32, [f32; 3]),
     /// The view on the screen, without the panel.
-    View(Basis, [u32; 2]),
+    View(Pose, [u32; 2]),
 }
 
 /// The state of the export.
@@ -44,7 +44,7 @@ impl Export {
         recipe: &Recipe,
         look: &Look,
         cube_size: u32,
-        view: (Basis, [u32; 2]),
+        view: (Pose, [u32; 2]),
     ) {
         if let Some(worker) = self.worker.take_if(|w| w.is_finished()) {
             self.message = worker
@@ -64,7 +64,7 @@ impl Export {
                 .on_hover_text(hint)
                 .clicked()
             {
-                self.asked = Some(Task::Skybox(cube_size));
+                self.asked = Some(Task::Skybox(cube_size, view.0.eye));
             }
             let hint = format!("This view at full quality, to {SHOT_DIR}");
             if ui
@@ -109,9 +109,9 @@ fn save(
     look: &Look,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     match task {
-        Task::Skybox(size) => {
+        Task::Skybox(size, eye) => {
             let dir = folder(recipe, look);
-            studio.export(recipe, look, size, &dir)?;
+            studio.export(recipe, look, size, eye, &dir)?;
             Ok(dir)
         }
         Task::View(view, size) => {

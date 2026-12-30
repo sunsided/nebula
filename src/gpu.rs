@@ -2,31 +2,34 @@
 //!
 //! ```mermaid
 //! flowchart LR
-//!     R[Recipe] --> P[preview cube, at once]
-//!     R --> F[full cube, tile by tile]
-//!     C[Camera at rest] --> S[screen target, native resolution]
-//!     P --> K[sky pass]
+//!     R[Recipe] --> L[light volume and glow cube, at once]
+//!     C[camera moves] --> F[flow: a small image in each frame, added to the last picture]
+//!     C2[camera rests] --> S[screen target, tile by tile]
+//!     L --> K[sky pass]
 //!     F --> K
 //!     S --> K
 //!     T[stars, per pixel] --> K
 //! ```
 //!
-//! The cubes cover every direction, so the sky can turn at full frame rate. As soon as the
-//! camera rests, the screen target takes over with one texel for each pixel.
+//! Every picture has one texel for each pixel of the screen. Nothing is stretched.
 
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
 
-use crate::camera::{Basis, FACES};
+use crate::camera::{FACES, Pose};
 use crate::recipe::Params;
 
+mod flow;
 mod glow;
+mod pair;
 mod pipelines;
 mod target;
 pub mod timer;
 mod volume;
 
+use flow::{Flow, Gpu};
 use glow::Glow;
+use pair::Pair;
 use pipelines::{
     BakeLayouts, bake_groups, bake_pipeline, light_pipeline, noise_pipeline, sky_group,
     sky_pipeline, uniform,
@@ -37,31 +40,40 @@ use volume::{LIGHT_SIZE, NOISE_SIZE};
 
 /// Emission lines and scattered starlight.
 const LINES_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Transmittance.
-const THROUGH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+/// Transmittance, and one divided by the distance of the gas. The flow stores a count instead.
+const THROUGH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 
 /// Distance between two views in the view buffer. Every backend accepts this alignment.
 const VIEW_STRIDE: u32 = 256;
-/// First view of the preview cube, the full cube and the screen target.
+/// First view of the first glow cube. The blur between its levels uses the same views.
 const PREVIEW_SLOT: u32 = 0;
-/// See [`PREVIEW_SLOT`].
-const FULL_SLOT: u32 = 6;
-/// See [`PREVIEW_SLOT`].
-const SCREEN_SLOT: u32 = 12;
+/// First view of each glow cube. A cube uses six views.
+const PREVIEW_SLOTS: [u32; 2] = [PREVIEW_SLOT, 6];
+/// View of the small image for a moving camera.
+const FLOW_SLOT: u32 = 12;
+/// View of the screen target.
+const SCREEN_SLOT: u32 = 13;
 /// Number of views in the view buffer.
-const SLOTS: u32 = 13;
+const SLOTS: u32 = 14;
 
-/// Edge length of the preview cube.
+/// Edge length of a glow cube.
 const PREVIEW_SIZE: u32 = 256;
-/// Samples for each texel of the preview cube.
+/// Samples for each texel of a glow cube.
 const PREVIEW_SAMPLES: u32 = 2;
-/// Samples for each texel of the full cube.
-const FULL_SAMPLES: u32 = 6;
+/// March steps for a glow cube.
+const PREVIEW_STEPS: f32 = 56.0;
+/// Distance that the camera may move before the glow is out of date.
+const PREVIEW_REACH: f32 = 0.05;
 /// Samples for each pixel of the screen target.
 pub const SCREEN_SAMPLES: u32 = 32;
-
-/// Samples of the screen target that come before the first pass of the cube.
-const FIRST_LOOK: u32 = 4;
+/// Samples of the screen target before it replaces the flow.
+const FIRST_LOOK: u32 = 6;
+/// Time to blend from the flow to the screen target, in seconds.
+const REST_FADE: f32 = 0.4;
+/// March steps for the screen target.
+const STEPS: f32 = 110.0;
+/// March steps for the flow.
+const FLOW_STEPS: f32 = 72.0;
 
 /// Number of bright stars with diffraction spikes.
 pub const HEROES: usize = 24;
@@ -76,7 +88,7 @@ struct View {
     up: [f32; 4],
     /// View direction, and the angle of one pixel.
     forward: [f32; 4],
-    /// Number of march steps.
+    /// Number of march steps, and the distance of the camera from the start position.
     quality: [f32; 4],
 }
 
@@ -90,7 +102,7 @@ pub struct Sky {
     up: [f32; 4],
     /// View direction, and the angle of one pixel.
     forward: [f32; 4],
-    /// Weight of the full cube, weight of the screen target, exposure, contrast.
+    /// Weight of the picture at rest, index of the moving picture, exposure, contrast.
     pub mixing: [f32; 4],
     /// Saturation, star density, star brightness, number of spike axes.
     pub look: [f32; 4],
@@ -104,12 +116,20 @@ pub struct Sky {
     pub planet: [f32; 4],
     /// Direction to the sun of the planet, and strength of the glow.
     pub sun: [f32; 4],
+    /// Distance of the camera from the start position.
+    eye: [f32; 4],
+    /// 1 if the star flares follow the camera, 0 if they are fixed to the sky. Three free values.
+    pub lens: [f32; 4],
+    /// Position and blend weight of both glow cubes.
+    glows: [[f32; 4]; 2],
 }
 
 impl Sky {
     /// Sets the view for a viewport of `size` pixels.
-    pub fn set_view(&mut self, basis: Basis, size: [u32; 2]) {
-        let view = View::new(basis, size, 0.0);
+    pub fn set_view(&mut self, pose: Pose, size: [u32; 2]) {
+        let view = View::new(pose, size, 0.0);
+        let [x, y, z] = pose.eye;
+        self.eye = [x, y, z, 0.0];
         self.right = view.right;
         self.up = view.up;
         self.forward = view.forward;
@@ -117,12 +137,14 @@ impl Sky {
 }
 
 impl View {
-    /// Packs a basis for a target of `size` pixels.
+    /// Packs a pose for a target of `size` pixels.
     #[expect(
         clippy::cast_precision_loss,
         reason = "texture sizes are far below 2^24"
     )]
-    fn new(basis: Basis, size: [u32; 2], steps: f32) -> Self {
+    fn new(pose: Pose, size: [u32; 2], steps: f32) -> Self {
+        let basis = pose.basis;
+        let [x, y, z] = pose.eye;
         let pack = |v: [f32; 3], w| [v[0], v[1], v[2], w];
         let [width, height] = size.map(|s| s as f32);
         let half_height = basis.up.iter().map(|c| c * c).sum::<f32>().sqrt();
@@ -131,20 +153,9 @@ impl View {
             right: pack(basis.right, width),
             up: pack(basis.up, height),
             forward: pack(basis.forward, 2.0 * half_height / height),
-            quality: [steps, 0.0, 0.0, 0.0],
+            quality: [steps, x, y, z],
         }
     }
-}
-
-/// How far the textures have progressed.
-#[derive(Clone, Copy)]
-pub struct Progress {
-    /// True when the full cube covers the whole sky.
-    pub cube_ready: bool,
-    /// True when the screen target covers the whole view.
-    pub screen_ready: bool,
-    /// Finished part of all work, 0..=1.
-    pub fraction: f32,
 }
 
 /// Owns every texture and pipeline.
@@ -163,8 +174,8 @@ pub struct Renderer {
     bake_groups: [wgpu::BindGroup; 2],
     /// Transmittance from each point to each star.
     light_volume: wgpu::TextureView,
-    /// Makes the small levels of the preview cube.
-    glow: Glow,
+    /// Makes the small levels of each glow cube.
+    glows: [Glow; 2],
     /// Keeps the bake within its time limit.
     timer: Timer,
     /// Bind group of the sky pass. Depends on the textures.
@@ -175,38 +186,29 @@ pub struct Renderer {
     views: wgpu::Buffer,
     /// Holds [`Sky`].
     sky_uniform: wgpu::Buffer,
-    /// Small cube that follows every change at once.
-    preview: Target,
-    /// Large cube for a moving camera.
-    full: Target,
-    /// Native resolution for a camera at rest.
+    /// Small cubes with the glow.
+    previews: Pair,
+    /// The picture of a moving camera.
+    flow: Flow,
+    /// The picture of a camera at rest.
     screen: Target,
     /// The view in the screen target. `None` while the camera moves.
-    screen_view: Option<Basis>,
-    /// March steps for the full cube and the screen target.
-    steps: f32,
+    screen_pose: Option<Pose>,
+    /// Blend weight of the screen target, 0..=1.
+    rest: f32,
 }
 
 impl Renderer {
-    /// Makes a renderer that draws to `format`, with a full cube of `cube_size` texels per edge.
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-        cube_size: u32,
-    ) -> Self {
+    /// Makes a renderer that draws to `format`.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         let params = uniform(device, "params", size_of::<Params>() as u64);
         let views = uniform(device, "views", u64::from(SLOTS * VIEW_STRIDE));
         let sky_uniform = uniform(device, "sky", size_of::<Sky>() as u64);
 
-        let preview = Target::layered_cube(
-            device,
-            PREVIEW_SIZE,
-            glow::LEVELS,
-            PREVIEW_SLOT,
-            PREVIEW_SAMPLES,
-        );
-        let full = Target::cube(device, cube_size, FULL_SLOT, FULL_SAMPLES);
+        let previews = PREVIEW_SLOTS.map(|slot| {
+            Target::layered_cube(device, PREVIEW_SIZE, glow::LEVELS, slot, PREVIEW_SAMPLES)
+        });
+        let flow = Flow::new(device);
         let screen = Target::flat(device, [1, 1], SCREEN_SLOT, SCREEN_SAMPLES);
 
         let noise_volume = volume::create(device, "noise", NOISE_SIZE);
@@ -225,11 +227,13 @@ impl Renderer {
         );
 
         let sky_pipeline = sky_pipeline(device, format);
+        let [a, b] = flow.pictures();
         let sky_group = sky_group(
             device,
             &sky_pipeline,
             &sky_uniform,
-            [&preview, &full, &screen],
+            [a, b, &screen],
+            previews.each_ref(),
         );
 
         let renderer = Self {
@@ -237,7 +241,7 @@ impl Renderer {
             queue: queue.clone(),
             bake: bake_pipeline(device, &layouts),
             light: light_pipeline(device, &layouts),
-            glow: Glow::new(device, &views, &preview),
+            glows: previews.each_ref().map(|p| Glow::new(device, &views, p)),
             timer: Timer::new(device, queue),
             sky: sky_pipeline,
             bake_groups,
@@ -246,84 +250,159 @@ impl Renderer {
             params,
             views,
             sky_uniform,
-            preview,
-            full,
+            previews: Pair::new(previews),
+            flow,
             screen,
-            screen_view: None,
-            steps: 110.0,
+            screen_pose: None,
+            rest: 0.0,
         };
-        renderer.write_cube_views();
+        // The blur of both glow cubes reads the first views. Only their directions matter.
+        let origin = Pose {
+            eye: [0.0; 3],
+            basis: FACES[0],
+        };
+        renderer.write_cube_views(PREVIEW_SLOT, origin);
 
         renderer
     }
 
-    /// Starts a new nebula. The old one stays visible only until the preview is done.
+    /// Starts a new nebula.
     pub fn set_params(&mut self, params: &Params) {
         self.queue
             .write_buffer(&self.params, 0, bytemuck::bytes_of(params));
-        self.preview.restart();
-        self.full.restart();
-        self.screen.restart();
+        self.previews.clear();
+        self.flow.clear();
+        self.drop_screen();
     }
 
-    /// Changes the edge length of the full cube.
-    pub fn set_cube_size(&mut self, size: u32) {
-        self.full = Target::cube(&self.device, size, FULL_SLOT, FULL_SAMPLES);
-        self.write_cube_views();
-        self.rebind();
-    }
-
-    /// Tells the screen target what to show. `None` means that the camera moves.
-    pub fn set_screen(&mut self, view: Option<Basis>, size: [u32; 2]) {
+    /// Changes the size of all pictures.
+    pub fn set_screen_size(&mut self, size: [u32; 2]) {
         let size = size.map(|s| s.clamp(1, self.device.limits().max_texture_dimension_2d));
-        if self.screen_view == view && (view.is_none() || self.screen.size == size) {
+        if self.screen.size == size {
             return;
         }
 
-        self.screen_view = view;
-        self.screen.restart();
-        let Some(basis) = view else { return };
-        if self.screen.size != size {
-            self.screen = Target::flat(&self.device, size, SCREEN_SLOT, SCREEN_SAMPLES);
-            self.rebind();
-        }
-
-        self.write_view(SCREEN_SLOT, &View::new(basis, size, self.steps));
+        self.screen = Target::flat(&self.device, size, SCREEN_SLOT, SCREEN_SAMPLES);
+        self.flow.resize(&self.device, size);
+        self.drop_screen();
+        let [a, b] = self.flow.pictures();
+        self.sky_group = sky_group(
+            &self.device,
+            &self.sky,
+            &self.sky_uniform,
+            [a, b, &self.screen],
+            self.previews.targets.each_ref(),
+        );
     }
 
-    /// Continues the bake for about `limit` milliseconds of GPU time. `frame` is the last frame
-    /// time in seconds.
+    /// Continues the pictures of the view `now` for about `limit` milliseconds of GPU time.
     ///
-    /// The preview always finishes in one call. After it come a first look at the screen target,
-    /// one pass of the cube, the rest of the screen target, and the rest of the cube.
-    pub fn advance(&mut self, limit: f32, frame: f32) {
+    /// Call this for each frame while [`Renderer::progress`] is below 1. `still` is true if the
+    /// camera rests. `frame` is the last frame time in seconds.
+    pub fn advance(&mut self, now: Pose, still: bool, limit: f32, frame: f32) {
         let mut encoder = self.encoder();
-        if self.preview.is_done() {
-            let budget = self.timer.budget(limit, frame);
-            self.timer.start(&mut encoder);
-            let mut left = budget;
-            let mut bake = |target: &mut Target, passes: u32| {
-                left -= target.bake(&mut encoder, &self.bake, &self.bake_groups, passes, left);
-            };
-            let look = self.screen_view.is_some();
-            if look {
-                bake(&mut self.screen, FIRST_LOOK);
-            }
-            bake(&mut self.full, 1);
-            if look {
-                bake(&mut self.screen, SCREEN_SAMPLES);
-            }
-            bake(&mut self.full, FULL_SAMPLES);
-            self.timer.stop(&mut encoder, budget - left);
-        } else {
-            self.bake_preview(&mut encoder);
+        if self.previews.pose().is_none() {
+            self.start_nebula(&mut encoder, now);
         }
 
+        let budget = self.timer.budget(limit, frame);
+        self.timer.start(&mut encoder);
+        let mut used = self.bake_glow(&mut encoder, now);
+        let left = budget.saturating_sub(used).max(1);
+        used += if still {
+            self.rest_at(&mut encoder, now, left)
+        } else {
+            self.move_to(&mut encoder, now, left)
+        };
+        self.timer.stop(&mut encoder, used);
+
+        if let Some(index) = self.previews.settle(frame) {
+            self.glows[index].spread(&mut encoder);
+        }
+        if still && self.screen.has(FIRST_LOOK) {
+            self.rest = (self.rest + frame / REST_FADE).min(1.0);
+        }
         self.queue.submit([encoder.finish()]);
     }
 
-    /// Records everything that a new nebula needs first: shadows, the preview cube and the glow.
-    fn bake_preview(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    /// Continues the glow cube, and starts a new one if the camera has left the old one. Returns the
+    /// number of tiles.
+    fn bake_glow(&mut self, encoder: &mut wgpu::CommandEncoder, now: Pose) -> u32 {
+        let far = |pose: Pose| pose.distance(now) > PREVIEW_REACH;
+        if self.previews.is_idle() && self.previews.pose().is_none_or(far) {
+            let index = self.previews.begin(now);
+            self.write_cube_views(PREVIEW_SLOTS[index], now);
+        }
+
+        self.previews.back().map_or(0, |cube| {
+            cube.bake(encoder, &self.bake, &self.bake_groups, PREVIEW_SAMPLES, 1)
+        })
+    }
+
+    /// Continues the picture of a moving camera. Returns the number of tiles.
+    fn move_to(&mut self, encoder: &mut wgpu::CommandEncoder, now: Pose, budget: u32) -> u32 {
+        // The picture at rest is the best start.
+        let ready = self.rest >= 1.0;
+        let seed = self.screen_pose.filter(|_| ready);
+        let used = self.flow_step(encoder, now, false, seed, budget);
+        self.drop_screen();
+
+        used
+    }
+
+    /// Continues the picture of a camera at rest. Returns the number of tiles.
+    fn rest_at(&mut self, encoder: &mut wgpu::CommandEncoder, now: Pose, budget: u32) -> u32 {
+        if self.screen_pose != Some(now) {
+            self.drop_screen();
+            self.screen_pose = Some(now);
+            let view = View::new(now, self.screen.size, STEPS);
+            self.write_view(SCREEN_SLOT, &view);
+        }
+
+        // Until the picture is good enough, the flow continues with half of the time.
+        let mut used = 0;
+        if self.rest < 1.0 {
+            used = self.flow_step(encoder, now, true, None, budget.div_ceil(2));
+        }
+        let left = budget.saturating_sub(used).max(1);
+        let (bake, groups) = (&self.bake, &self.bake_groups);
+
+        used + self
+            .screen
+            .bake(encoder, bake, groups, SCREEN_SAMPLES, left)
+    }
+
+    /// Records one step of the flow. `seed` is the view of the screen target, to start from it.
+    fn flow_step(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        now: Pose,
+        still: bool,
+        seed: Option<Pose>,
+        budget: u32,
+    ) -> u32 {
+        let gpu = Gpu {
+            device: &self.device,
+            queue: &self.queue,
+            views: &self.views,
+            bake: &self.bake,
+            bake_groups: &self.bake_groups,
+            steps: FLOW_STEPS,
+        };
+        let seed = seed.map(|pose| (&self.screen, pose));
+
+        self.flow.advance(gpu, encoder, now, still, seed, budget)
+    }
+
+    /// Drops the picture at rest.
+    fn drop_screen(&mut self) {
+        self.screen.restart();
+        self.screen_pose = None;
+        self.rest = 0.0;
+    }
+
+    /// Records everything that a new nebula needs first: shadows, a glow cube and its blur.
+    fn start_nebula(&mut self, encoder: &mut wgpu::CommandEncoder, pose: Pose) {
         let group = &self.bake_groups[0];
         volume::fill(
             encoder,
@@ -332,15 +411,14 @@ impl Renderer {
             &self.light,
             Some(group),
         );
-        let preview = &mut self.preview;
-        preview.bake(
-            encoder,
-            &self.bake,
-            &self.bake_groups,
-            PREVIEW_SAMPLES,
-            u32::MAX,
-        );
-        self.glow.spread(encoder);
+        let index = self.previews.begin(pose);
+        self.write_cube_views(PREVIEW_SLOTS[index], pose);
+        if let Some(cube) = self.previews.back() {
+            let groups = &self.bake_groups;
+            cube.bake(encoder, &self.bake, groups, PREVIEW_SAMPLES, u32::MAX);
+        }
+        self.previews.settle(0.0);
+        self.glows[index].spread(encoder);
     }
 
     /// A new command encoder.
@@ -351,15 +429,21 @@ impl Renderer {
             })
     }
 
-    /// Bakes only the screen target until it has `samples` samples, for offline images.
+    /// Bakes one view with `samples` samples and nothing else, for offline images.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn finish_screen(&mut self, samples: u32) -> Result<(), wgpu::PollError> {
+    pub fn finish_view(
+        &mut self,
+        pose: Pose,
+        size: [u32; 2],
+        samples: u32,
+    ) -> Result<(), wgpu::PollError> {
         let start = std::time::Instant::now();
+        self.set_screen_size(size);
+        self.drop_screen();
+        self.write_view(SCREEN_SLOT, &View::new(pose, self.screen.size, STEPS));
         let mut encoder = self.encoder();
-        self.bake_preview(&mut encoder);
+        self.start_nebula(&mut encoder, pose);
         self.queue.submit([encoder.finish()]);
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        log::info!("first look: {:.1?}", start.elapsed());
 
         while !self.screen.has(samples) {
             let mut encoder = self.encoder();
@@ -369,30 +453,31 @@ impl Renderer {
             self.queue.submit([encoder.finish()]);
             self.device.poll(wgpu::PollType::wait_indefinitely())?;
         }
+        self.screen_pose = Some(pose);
+        self.rest = 1.0;
         log::info!("{samples} samples: {:.1?}", start.elapsed());
 
         Ok(())
     }
 
-    /// The state of the textures.
-    pub fn progress(&self) -> Progress {
-        let screen = if self.screen_view.is_some() {
+    /// Finished part of the picture at rest for the view `now`, 0..=1.
+    pub fn progress(&self, now: Pose) -> f32 {
+        if self.screen_pose == Some(now) && self.rest >= 1.0 && self.previews.is_idle() {
             self.screen.fraction()
+        } else if self.screen_pose == Some(now) {
+            self.screen.fraction().min(0.99)
         } else {
             0.0
-        };
-
-        Progress {
-            cube_ready: self.full.is_covered(),
-            screen_ready: self.screen_view.is_some() && self.screen.is_covered(),
-            fraction: f32::midpoint(self.full.fraction(), screen),
         }
     }
 
     /// Uploads the uniforms of the sky pass.
-    pub fn set_sky(&self, sky: &Sky) {
+    pub fn set_sky(&self, mut sky: Sky) {
+        sky.mixing[0] = self.rest;
+        sky.mixing[1] = f32::from(self.flow.front() == Some(1));
+        sky.glows = self.previews.layers();
         self.queue
-            .write_buffer(&self.sky_uniform, 0, bytemuck::bytes_of(sky));
+            .write_buffer(&self.sky_uniform, 0, bytemuck::bytes_of(&sky));
     }
 
     /// Draws the sky into the current viewport.
@@ -402,17 +487,11 @@ impl Renderer {
         pass.draw(0..3, 0..1);
     }
 
-    /// Uploads the views of both cubes.
-    fn write_cube_views(&self) {
-        for (slot, face) in (0_u32..).zip(FACES) {
-            self.write_view(
-                PREVIEW_SLOT + slot,
-                &View::new(face, self.preview.size, 56.0),
-            );
-            self.write_view(
-                FULL_SLOT + slot,
-                &View::new(face, self.full.size, self.steps),
-            );
+    /// Uploads the six views of a glow cube, from `slot` on.
+    fn write_cube_views(&self, slot: u32, pose: Pose) {
+        for (slot, basis) in (slot..).zip(FACES) {
+            let view = View::new(Pose { basis, ..pose }, [PREVIEW_SIZE; 2], PREVIEW_STEPS);
+            self.write_view(slot, &view);
         }
     }
 
@@ -421,11 +500,5 @@ impl Renderer {
         let offset = u64::from(slot * VIEW_STRIDE);
         self.queue
             .write_buffer(&self.views, offset, bytemuck::bytes_of(view));
-    }
-
-    /// Makes the sky bind group again after a texture changed.
-    fn rebind(&mut self) {
-        let targets = [&self.preview, &self.full, &self.screen];
-        self.sky_group = sky_group(&self.device, &self.sky, &self.sky_uniform, targets);
     }
 }

@@ -9,6 +9,8 @@ use eframe::wgpu;
 pub const FEATURES: wgpu::Features =
     wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
 
+/// Frame time in seconds that is too long for 60 frames per second, with room for jitter.
+const LATE_FRAME: f32 = 0.022;
 /// Bytes for two timestamps.
 const BYTES: u64 = 16;
 /// Limits for the number of tiles in one frame.
@@ -20,8 +22,10 @@ pub struct Timer {
     queries: Option<Queries>,
     /// Tiles for the next frame.
     tiles: f32,
-    /// Shortest frame time so far, for devices without timestamps.
-    best_frame: f32,
+    /// Peak GPU time of one tile in milliseconds. Fades slowly, never 0.
+    cost: f32,
+    /// Growth of the budget for each frame in time. Only for GPUs without timestamps.
+    rise: f32,
 }
 
 /// The objects for one measurement at a time.
@@ -65,7 +69,8 @@ impl Timer {
         Self {
             queries,
             tiles: 4.0,
-            best_frame: 1.0 / 30.0,
+            cost: 1.0,
+            rise: 1.1,
         }
     }
 
@@ -78,19 +83,20 @@ impl Timer {
     )]
     pub fn budget(&mut self, limit: f32, frame: f32) -> u32 {
         let wanted = if let Some(queries) = &mut self.queries {
-            let measured = queries.take();
-            measured.map(|(tiles, ms)| tiles * limit / ms.max(0.01))
+            if let Some((tiles, ms)) = queries.take() {
+                // Dense gas costs far more than empty sky, so the most expensive tiles count.
+                self.cost = (ms / tiles).max(self.cost * 0.97);
+            }
+            limit / self.cost
         } else {
-            self.best_frame = self.best_frame.min(frame.max(0.004));
-            let slow = frame > self.best_frame * 1.25;
-            Some(self.tiles * if slow { 0.6 } else { 1.05 })
+            // After a late frame the limit is known, so the budget rises only slowly.
+            let late = frame > LATE_FRAME;
+            if late {
+                self.rise = 1.005;
+            }
+            self.tiles * if late { 0.7 } else { self.rise }
         };
-        if let Some(wanted) = wanted {
-            // Falls at once, but rises in small steps: the next tiles can be more expensive.
-            self.tiles = wanted
-                .min(self.tiles * 1.5 + 1.0)
-                .clamp(*TILES.start(), *TILES.end());
-        }
+        self.tiles = wanted.clamp(*TILES.start(), *TILES.end());
 
         self.tiles as u32
     }

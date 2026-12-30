@@ -1,7 +1,7 @@
 // Marches one nebula volume and writes emission-line strengths, not colours.
 //
 // target 0: rgb = S II, H-alpha, O III; a = starlight scattered by dust
-// target 1: r   = transmittance of everything behind the nebula
+// target 1: r   = transmittance of everything behind the nebula, g = 1 / distance of the gas
 //
 // The sky pass maps the lines to colours, the way narrow-band images are composed.
 
@@ -44,7 +44,7 @@ struct View {
     up: vec4<f32>,
     // xyz: direction, w: angle of one pixel in radians
     forward: vec4<f32>,
-    // x: march steps
+    // x: march steps, yzw: distance of the camera from the start position
     quality: vec4<f32>,
 };
 
@@ -166,6 +166,10 @@ struct Medium {
 
 // True while only `cold` matters. Lets the kinds skip the glowing gas.
 var<private> shade_only: bool = false;
+
+fn eye() -> vec3<f32> {
+    return vec3<f32>(0.0, 0.0, P.scene.z) + V.quality.yzw;
+}
 
 fn kind() -> u32 {
     return u32(P.origin.w);
@@ -428,8 +432,8 @@ fn medium(p: vec3<f32>, oct: i32) -> Medium {
         m.room = 0.11;
     }
     // Keeps the camera itself in clear space.
-    let near = length(p - vec3<f32>(0.0, 0.0, P.scene.z));
-    let clear = smoothstep(0.25, 1.0, near);
+    // The shadows are the same for every camera, so they ignore this.
+    let clear = select(smoothstep(0.12, 0.75, length(p - eye())), 1.0, shade_only);
     m.cold *= P.matter.z * clear;
     m.hot *= P.matter.z * clear;
     m.lines *= P.matter.z;
@@ -533,7 +537,7 @@ fn backdrop(dir: vec3<f32>, oct: i32) -> vec4<f32> {
     let band = 0.3 + 0.7 * smoothstep(-0.4, 0.5, w.y + 0.2);
     let c = clouds * clouds * lanes * band;
     // Gas behind the cluster catches its light.
-    let cam = vec3<f32>(0.0, 0.0, P.scene.z);
+    let cam = eye();
     var halo = 0.0;
     for (var i = 0u; i < MAX_LIGHTS; i++) {
         let away = 1.0 - dot(dir, normalize(P.lights[i].xyz - cam));
@@ -559,12 +563,15 @@ fn fs_main(in: VsOut) -> Out {
     let grain = pcg3d(vec3<u32>(vec2<u32>(in.pos.xy), 7u)).x >> 8u;
     let jitter = fract(f32(grain) / 16777216.0 + sample * 0.6180340);
 
-    let cam = vec3<f32>(0.0, 0.0, P.scene.z);
+    let cam = eye();
     // Stops the noise at the size of a pixel: more zoom, more octaves.
     let footprint = V.forward.w * max(P.scene.z, 0.6);
     let oct = clamp(i32(floor(log2(0.22 / footprint))), 3, 10);
 
     var sum = vec4<f32>(0.0);
+    // Mean of 1 / distance, weighted with what each step adds to the image.
+    var nearness = 0.0;
+    var weights = 1e-4;
     // Blue light is absorbed more than red light.
     var through = vec4<f32>(1.0);
     let extinction = vec4<f32>(0.74, 0.78, 1.12, 1.0);
@@ -592,13 +599,20 @@ fn fs_main(in: VsOut) -> Out {
                 let len = dt * clamp(m.room * 9.0, 0.6, 2.2);
                 let step_through = exp(-m.cold * COLD_OPACITY * P.matter.w * len * extinction);
                 let e = emission(p, m, dir, oct);
-                sum += through * (0.5 + 0.5 * step_through) * e * len;
+                let light = through * (0.5 + 0.5 * step_through) * e * len;
+                sum += light;
+                let weight = dot(light, vec4<f32>(1.0)) + 0.5 * through.a * (1.0 - step_through.a);
+                nearness += weight / max(t, 0.1);
+                weights += weight;
                 through *= step_through;
                 t += len;
             }
         }
     }
 
-    sum += backdrop(dir, oct) * through;
-    return Out(min(sum, vec4<f32>(400.0)), vec4<f32>(through.a, 0.0, 0.0, 1.0));
+    // The backdrop is infinitely far away, so it adds only to the weight.
+    let back = backdrop(dir, oct) * through;
+    sum += back;
+    weights += dot(back, vec4<f32>(1.0));
+    return Out(min(sum, vec4<f32>(400.0)), vec4<f32>(through.a, nearness / weights, 0.0, 1.0));
 }

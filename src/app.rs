@@ -3,8 +3,8 @@
 use eframe::egui::{self, Align2, Key, RichText, Ui, vec2};
 use eframe::{egui_wgpu, wgpu};
 
-use crate::camera::{Basis, Camera};
-use crate::gpu::{Renderer, Sky};
+use crate::camera::{Camera, Pose};
+use crate::gpu::Renderer;
 use crate::look::{Look, Spikes};
 use crate::palette::PALETTES;
 use crate::recipe::{Kind, Knobs, Recipe};
@@ -13,15 +13,14 @@ use crate::theme::{self, MUTED};
 use crate::widgets::{hero_button, kind_card, knob, progress_line, section, swatch};
 
 /// Edge lengths for the full cube.
+#[cfg(not(target_arch = "wasm32"))]
 const CUBE_SIZES: [u32; 3] = [1024, 2048, 4096];
-/// The edge length at the start. Browsers have less memory to spare.
-const START_CUBE: u32 = if cfg!(target_arch = "wasm32") {
-    1024
-} else {
-    2048
-};
 /// The camera counts as still after this time without a change, in seconds.
 const REST_TIME: f64 = 0.12;
+/// How far the drift goes to each side.
+const DRIFT_REACH: f32 = 0.75;
+/// How far the ship can fly from the start, for each axis.
+const RANGE: [f32; 3] = [1.8, 1.2, 1.9];
 /// Width of the panel content in points.
 const PANEL_WIDTH: f32 = 296.0;
 
@@ -37,13 +36,18 @@ pub struct App {
     target: Camera,
     /// Time of the last camera change, in seconds.
     moved_at: f64,
-    /// Blend weight of the full cube, 0..=1.
-    cube_weight: f32,
-    /// Blend weight of the screen target, 0..=1.
-    screen_weight: f32,
+    /// Flight speed now, in units for each second.
+    velocity: [f32; 3],
+    /// Top flight speed. The gas has a radius of about 2 units.
+    speed: f32,
+    /// True if the ship drifts past the nebula on its own.
+    drift: bool,
+    /// Direction of the drift: -1.0 is left, 1.0 is right.
+    drift_side: f32,
     /// GPU time for the bake in each frame, in milliseconds.
     gpu_time: f32,
-    /// Edge length of the full cube.
+    /// Edge length of the faces of an exported skybox.
+    #[cfg(not(target_arch = "wasm32"))]
     cube_size: u32,
     /// True if the panel is visible.
     panel: bool,
@@ -85,7 +89,7 @@ impl App {
             seed: 1,
             knobs: Knobs::default(),
         };
-        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, gpu.target_format, START_CUBE);
+        let mut renderer = Renderer::new(&gpu.device, &gpu.queue, gpu.target_format);
         renderer.set_params(&recipe.params());
         gpu.renderer.write().callback_resources.insert(renderer);
 
@@ -98,10 +102,13 @@ impl App {
             camera: Camera::default(),
             target: Camera::default(),
             moved_at: 0.0,
-            cube_weight: 0.0,
-            screen_weight: 0.0,
-            gpu_time: 4.0,
-            cube_size: START_CUBE,
+            velocity: [0.0; 3],
+            speed: 0.08,
+            drift: false,
+            drift_side: 1.0,
+            gpu_time: 6.0,
+            #[cfg(not(target_arch = "wasm32"))]
+            cube_size: 2048,
             panel: true,
             #[cfg(not(target_arch = "wasm32"))]
             export: export::Export::default(),
@@ -167,6 +174,64 @@ impl App {
         }
     }
 
+    /// Flies the ship: W A S D, Q and E for down and up, or the drift.
+    fn fly(&mut self, ctx: &egui::Context) {
+        let dt = ctx.input(|i| i.stable_dt.min(0.05));
+        let mut wish = [0.0_f32; 3];
+        if ctx.memory(|m| m.focused().is_none()) {
+            let axis = |plus, minus| {
+                ctx.input(|i| f32::from(i.key_down(plus)) - f32::from(i.key_down(minus)))
+            };
+            wish = [
+                axis(Key::D, Key::A),
+                axis(Key::E, Key::Q),
+                axis(Key::W, Key::S),
+            ];
+        }
+        if self.drift {
+            if self.target.eye[0] * self.drift_side > DRIFT_REACH {
+                self.drift_side = -self.drift_side;
+            }
+            wish[0] += self.drift_side;
+        }
+
+        let (sin, cos) = self.camera.yaw.sin_cos();
+        let [side, up, ahead] = wish.map(|w| w * self.speed);
+        let climb = self.camera.pitch.sin();
+        // The drift follows the X axis. Manual flight follows the view.
+        let wanted = if self.drift {
+            [side, up, -ahead]
+        } else {
+            [
+                side * cos + ahead * sin,
+                up + ahead * climb,
+                side * sin - ahead * cos,
+            ]
+        };
+        // The ship is heavy: it speeds up and slows down gently.
+        let blend = 1.0 - (-dt * 2.0).exp();
+        for (v, w) in self.velocity.iter_mut().zip(wanted) {
+            *v += (w - *v) * blend;
+        }
+        if wish.iter().all(|w| w.abs() < f32::EPSILON)
+            && self.velocity.iter().all(|v| v.abs() < 5e-4)
+        {
+            self.velocity = [0.0; 3];
+            return;
+        }
+
+        for ((e, v), limit) in self.target.eye.iter_mut().zip(self.velocity).zip(RANGE) {
+            *e = (*e + v * dt).clamp(-limit, limit);
+        }
+        self.camera.eye = self.target.eye;
+        if self.drift {
+            // The pilot keeps an eye on the nebula.
+            self.target.yaw -= self.velocity[0] * dt / 2.2 * 0.7;
+        }
+        self.moved_at = ctx.input(|i| i.time);
+        ctx.request_repaint();
+    }
+
     /// Lets the camera glide to its target.
     fn glide(&mut self, ctx: &egui::Context) {
         if self.camera == self.target {
@@ -176,12 +241,20 @@ impl App {
         let (dt, now) = ctx.input(|i| (i.stable_dt.min(0.05), i.time));
         let blend = 1.0 - (-dt * 16.0).exp();
         let (from, to) = (self.camera, self.target);
-        let gap =
-            (to.yaw - from.yaw).abs() + (to.pitch - from.pitch).abs() + (to.fov - from.fov).abs();
+        let jump = from.eye.iter().zip(to.eye).map(|(a, b)| (a - b).abs());
+        let gap = jump.sum::<f32>()
+            + (to.yaw - from.yaw).abs()
+            + (to.pitch - from.pitch).abs()
+            + (to.fov - from.fov).abs();
         self.camera = if gap < 2e-4 {
             to
         } else {
+            let mut eye = from.eye;
+            for (e, t) in eye.iter_mut().zip(to.eye) {
+                *e += (t - *e) * blend;
+            }
             Camera {
+                eye,
                 yaw: egui::lerp(from.yaw..=to.yaw, blend),
                 pitch: egui::lerp(from.pitch..=to.pitch, blend),
                 fov: egui::lerp(from.fov..=to.fov, blend),
@@ -198,10 +271,10 @@ impl App {
         clippy::cast_precision_loss,
         reason = "window sizes are small positive numbers"
     )]
-    fn view(&self, area: egui::Rect, scale: f32) -> (Basis, [u32; 2]) {
+    fn view(&self, area: egui::Rect, scale: f32) -> (Pose, [u32; 2]) {
         let size = [area.width(), area.height()].map(|s| ((s * scale).round() as u32).max(1));
 
-        (self.camera.basis(size[0] as f32 / size[1] as f32), size)
+        (self.camera.pose(size[0] as f32 / size[1] as f32), size)
     }
 
     /// Continues the bake, uploads the uniforms and queues the sky for drawing.
@@ -209,35 +282,28 @@ impl App {
         let ctx = ui.ctx();
         let (dt, now) = ctx.input(|i| (i.stable_dt, i.time));
         let scale = ctx.pixels_per_point();
-        let (basis, size) = self.view(area, scale);
+        let (pose, size) = self.view(area, scale);
         let still = now - self.moved_at > REST_TIME;
-        renderer.set_screen(still.then_some(basis), size);
+        renderer.set_screen_size(size);
 
-        let busy = renderer.progress().fraction < 1.0;
+        let progress = renderer.progress(pose);
+        let busy = progress < 1.0 || !still;
         if busy {
-            renderer.advance(self.gpu_time, dt);
+            renderer.advance(pose, still, self.gpu_time, dt);
             ctx.request_repaint();
         }
 
-        let progress = renderer.progress();
-        self.cube_weight = fade(self.cube_weight, progress.cube_ready, dt);
-        self.screen_weight = fade(self.screen_weight, progress.screen_ready, dt);
-
-        let mut sky: Sky = self.look.sky(&self.recipe);
-        sky.set_view(basis, size);
-        sky.mixing[0] = self.cube_weight;
-        sky.mixing[1] = self.screen_weight;
+        let mut sky = self.look.sky(&self.recipe, pose.eye);
+        sky.set_view(pose, size);
+        sky.lens[0] = 1.0;
         sky.frame[0] = area.left() * scale;
         sky.frame[1] = area.top() * scale;
-        renderer.set_sky(&sky);
+        renderer.set_sky(sky);
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(area, SkyCallback));
 
         if busy && still {
-            progress_line(ui, area, progress.fraction);
-        }
-        if !still {
-            ctx.request_repaint();
+            progress_line(ui, area, progress);
         }
     }
 
@@ -267,11 +333,12 @@ impl App {
                             self.palettes(ui);
                             self.gas(ui);
                             self.image(ui);
+                            self.flight(ui);
                             self.quality(ui);
                         });
 
                     ui.add_space(4.0);
-                    let keys = "drag look · scroll zoom · space discover · H hide";
+                    let keys = "drag look · scroll zoom · WASD QE fly · space new · H hide";
                     ui.label(RichText::new(keys).small().color(MUTED));
                 });
             });
@@ -455,40 +522,49 @@ impl App {
         });
     }
 
-    /// The size of the cube, and the export.
+    /// The drift and the speed of the ship.
+    fn flight(&mut self, ui: &mut Ui) {
+        section(ui, "Flight");
+        ui.checkbox(&mut self.drift, "Drift past the nebula");
+        knob(
+            ui,
+            "Speed",
+            "Top speed. Fast flight shows the gas a little softer.",
+            &mut self.speed,
+            0.01..=0.40,
+            0.08,
+        );
+        if ui.button("Back to the start").clicked() {
+            self.drift = false;
+            self.velocity = [0.0; 3];
+            self.target = Camera::default();
+        }
+    }
+
+    /// The time limit, and the export.
     fn quality(&mut self, ui: &mut Ui) {
-        section(ui, "Skybox");
-        ui.horizontal(|ui| {
-            ui.label("Face size").on_hover_text(
-                "Sharpness while the camera moves. A still view always has full screen resolution.",
-            );
-            for size in CUBE_SIZES {
-                ui.selectable_value(&mut self.cube_size, size, size.to_string());
-            }
-        });
+        section(ui, "Performance");
         knob(
             ui,
             "GPU time",
             "Milliseconds for the bake in each frame. The rest belongs to your game.",
             &mut self.gpu_time,
             1.0..=14.0,
-            4.0,
+            6.0,
         );
         #[cfg(not(target_arch = "wasm32"))]
         {
+            section(ui, "Export");
+            ui.horizontal(|ui| {
+                ui.label("Skybox face size");
+                for size in CUBE_SIZES {
+                    ui.selectable_value(&mut self.cube_size, size, size.to_string());
+                }
+            });
             let view = self.view(ui.ctx().viewport_rect(), ui.ctx().pixels_per_point());
             self.export
                 .show(ui, &self.recipe, &self.look, self.cube_size, view);
         }
-    }
-}
-
-/// Moves a blend weight towards 1 while `ready`. Falls to 0 at once if not.
-fn fade(weight: f32, ready: bool, dt: f32) -> f32 {
-    if ready {
-        (weight + dt * 5.0).min(1.0)
-    } else {
-        0.0
     }
 }
 
@@ -499,7 +575,7 @@ impl eframe::App for App {
         };
         let area = ui.max_rect();
         let ctx = ui.ctx().clone();
-        let before = (self.recipe, self.cube_size);
+        let before = self.recipe;
         self.control(ui, area);
         if self.panel {
             self.panel(&ctx, area);
@@ -512,6 +588,7 @@ impl eframe::App for App {
                 }
             });
         }
+        self.fly(&ctx);
         self.glide(&ctx);
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -519,10 +596,7 @@ impl eframe::App for App {
 
         let mut egui_renderer = gpu.renderer.write();
         if let Some(renderer) = egui_renderer.callback_resources.get_mut::<Renderer>() {
-            if self.cube_size != before.1 {
-                renderer.set_cube_size(self.cube_size);
-            }
-            if self.recipe != before.0 {
+            if self.recipe != before {
                 renderer.set_params(&self.recipe.params());
             }
             self.render(ui, area, renderer);

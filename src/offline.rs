@@ -6,7 +6,7 @@ use std::path::Path;
 use eframe::wgpu;
 use miniscreenshot_wgpu::{Screenshot, capture};
 
-use crate::camera::{Basis, Camera, FACES};
+use crate::camera::{Camera, FACES, Pose};
 use crate::gpu::{Renderer, SCREEN_SAMPLES};
 use crate::look::Look;
 use crate::recipe::{Kind, Knobs, Recipe};
@@ -52,7 +52,7 @@ impl Studio {
         Self {
             device: device.clone(),
             queue: queue.clone(),
-            renderer: Renderer::new(device, queue, FORMAT, 1),
+            renderer: Renderer::new(device, queue, FORMAT),
             samples: SCREEN_SAMPLES,
         }
     }
@@ -66,17 +66,15 @@ impl Studio {
         &mut self,
         recipe: &Recipe,
         look: &Look,
-        view: Basis,
+        view: Pose,
         size: [u32; 2],
     ) -> Result<Screenshot, Box<dyn Error + Send + Sync>> {
         self.renderer.set_params(&recipe.params());
-        self.renderer.set_screen(Some(view), size);
-        self.renderer.finish_screen(self.samples)?;
+        self.renderer.finish_view(view, size, self.samples)?;
 
-        let mut sky = look.sky(recipe);
+        let mut sky = look.sky(recipe, view.eye);
         sky.set_view(view, size);
-        sky.mixing[1] = 1.0;
-        self.renderer.set_sky(&sky);
+        self.renderer.set_sky(sky);
 
         Ok(capture(&self.device, &self.queue, &self.draw(size))?)
     }
@@ -91,11 +89,12 @@ impl Studio {
         recipe: &Recipe,
         look: &Look,
         size: u32,
+        eye: [f32; 3],
         dir: &Path,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         std::fs::create_dir_all(dir)?;
         for (face, name) in FACES.into_iter().zip(FACE_NAMES) {
-            let image = self.shoot(recipe, look, face, [size, size])?;
+            let image = self.shoot(recipe, look, Pose { eye, basis: face }, [size, size])?;
             image.save(dir.join(format!("{name}.png")))?;
         }
 
@@ -179,7 +178,7 @@ pub fn shots(dir: &Path, job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> 
     std::fs::create_dir_all(dir)?;
     let mut studio = Studio::open()?;
     studio.samples = job.samples;
-    let view = Camera::default().basis(job.size[0] as f32 / job.size[1] as f32);
+    let view = Camera::default().pose(job.size[0] as f32 / job.size[1] as f32);
     for kind in Kind::ALL {
         let name = kind.name().to_lowercase();
         if !name.contains(&job.only) {
@@ -201,6 +200,7 @@ pub fn shots(dir: &Path, job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> 
                     &recipe,
                     &look,
                     job.size[0],
+                    [0.0; 3],
                     &dir.join(format!("{name}-{seed}")),
                 )?;
                 continue;

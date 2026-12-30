@@ -78,7 +78,7 @@ impl Look {
     ///
     /// Panics if `palette` is not an index into [`PALETTES`].
     #[expect(clippy::cast_precision_loss, reason = "the seed has 16 bits here")]
-    pub fn sky(&self, recipe: &Recipe) -> Sky {
+    pub fn sky(&self, recipe: &Recipe, eye: [f32; 3]) -> Sky {
         let mut sky = Sky::zeroed();
         sky.mixing = [0.0, 0.0, self.exposure, self.contrast];
         sky.look = [
@@ -89,8 +89,8 @@ impl Look {
         ];
         sky.frame = [0.0, 0.0, (recipe.seed & 0xFFFF) as f32, self.star_size];
         sky.palette = PALETTES[self.palette].lines.map(|[r, g, b]| [r, g, b, 1.0]);
-        sky.heroes = heroes(recipe);
-        let (planet, sun) = planet(recipe);
+        sky.heroes = heroes(recipe, eye);
+        let (planet, sun) = planet(recipe, eye);
         sky.planet = if self.planet { planet } else { [0.0; 4] };
         sky.sun = [sun[0], sun[1], sun[2], self.glow];
 
@@ -99,10 +99,10 @@ impl Look {
 }
 
 /// The hot stars of the nebula, then random bright stars in the rest of the sky.
-fn heroes(recipe: &Recipe) -> [[f32; 4]; HEROES] {
+fn heroes(recipe: &Recipe, eye: [f32; 3]) -> [[f32; 4]; HEROES] {
     let params = recipe.params();
     let mut rng = Rng::new(u64::from(recipe.seed) ^ 0x5EED_57A2);
-    let mut lights = params.visible_lights();
+    let mut lights = params.visible_lights(eye);
 
     [(); HEROES].map(|()| {
         if let Some(([x, y, z], power)) = lights.next() {
@@ -111,16 +111,18 @@ fn heroes(recipe: &Recipe) -> [[f32; 4]; HEROES] {
 
         let [x, y, z] = normalize(rng.in_ball(1.0));
         let power = 0.12 + 0.9 * rng.unit().powi(4);
-        [x, y, z, power * rng.sign()]
+        // Dark dust hides what is behind it, and only few stars are in front.
+        let side = if rng.chance(0.12) { 1.0 } else { -1.0 };
+        [x, y, z, power * side]
     })
 }
 
 /// Direction and angular radius of the planet, and the direction to the brightest star.
-fn planet(recipe: &Recipe) -> ([f32; 4], [f32; 3]) {
+fn planet(recipe: &Recipe, eye: [f32; 3]) -> ([f32; 4], [f32; 3]) {
     let mut rng = Rng::new(u64::from(recipe.seed) ^ 0x9_1A2E);
     let params = recipe.params();
     let brightest = params
-        .visible_lights()
+        .visible_lights(eye)
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map_or([0.0, 0.0, -1.0], |(dir, _)| dir);
 
@@ -128,5 +130,21 @@ fn planet(recipe: &Recipe) -> ([f32; 4], [f32; 3]) {
     let side = if brightest[0] > 0.0 { -1.0 } else { 1.0 };
     let [x, y, z] = normalize([side * rng.range(0.50, 0.72), rng.range(-0.36, -0.12), -1.0]);
 
-    ([x, y, z, rng.range(0.014, 0.040)], brightest)
+    // Closer than the nebula, so it passes by faster.
+    let distance = 1.2;
+    let radius = distance * rng.range(0.014, 0.040);
+    let to = [
+        x * distance - eye[0],
+        y * distance - eye[1],
+        z * distance - eye[2],
+    ];
+    let far = to
+        .iter()
+        .map(|c| c * c)
+        .sum::<f32>()
+        .sqrt()
+        .max(radius * 1.5);
+    let [x, y, z] = to.map(|c| c / far);
+
+    ([x, y, z, radius / far], brightest)
 }

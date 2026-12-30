@@ -5,7 +5,7 @@ use eframe::wgpu;
 use super::{LINES_FORMAT, THROUGH_FORMAT, VIEW_STRIDE};
 
 /// Edge length of a tile. Small enough that a slow GPU finishes one well within a frame.
-const TILE: u32 = 128;
+pub const TILE: u32 = 128;
 
 /// A pair of textures (lines and transmittance) with one or six layers.
 pub struct Target {
@@ -36,11 +36,6 @@ struct Tile {
 }
 
 impl Target {
-    /// Makes a cube map.
-    pub fn cube(device: &wgpu::Device, size: u32, slot: u32, samples: u32) -> Self {
-        Self::new(device, [size, size], 6, 1, slot, samples)
-    }
-
     /// Makes a plain texture.
     pub fn flat(device: &wgpu::Device, size: [u32; 2], slot: u32, samples: u32) -> Self {
         Self::new(device, size, 1, 1, slot, samples)
@@ -117,11 +112,6 @@ impl Target {
         self.has(self.samples)
     }
 
-    /// True when every texel has at least one sample.
-    pub fn is_covered(&self) -> bool {
-        self.has(1)
-    }
-
     /// True when every texel has at least `samples` samples, or all that this target takes.
     pub fn has(&self, samples: u32) -> bool {
         self.done >= samples.min(self.samples) * self.tiles_per_sample()
@@ -151,6 +141,47 @@ impl Target {
         }
 
         end - start
+    }
+
+    /// Starts a pass that replaces all texels of the first layer.
+    pub fn replace<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+        let attachments = self.layers[0].each_ref().map(|view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations::default(),
+            })
+        });
+
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("replace"),
+            color_attachments: &attachments,
+            ..Default::default()
+        })
+    }
+
+    /// Records sample number `sample` for the first `size` texels in one step.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "texture sizes are far below 2^24"
+    )]
+    pub fn bake_whole(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        groups: &[wgpu::BindGroup; 2],
+        sample: u32,
+        size: [u32; 2],
+    ) {
+        let [w, h] = [0, 1].map(|i| size[i].min(self.size[i]));
+        let mut pass = self.replace(encoder);
+        pass.set_viewport(0.0, 0.0, w as f32, h as f32, 0.0, 1.0);
+        pass.set_blend_constant(wgpu::Color::WHITE);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &groups[0], &[self.slot * VIEW_STRIDE]);
+        pass.set_bind_group(1, &groups[1], &[]);
+        pass.draw(3 * sample..3 * sample + 3, 0..1);
     }
 
     /// Records tiles in one render pass, until `end` or until the layer or sample changes.

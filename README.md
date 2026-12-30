@@ -28,17 +28,26 @@ panel. Double-click a slider to reset it.
 
 1. **Volumes:** `shaders/noise.wgsl` fills a small noise texture once. For each nebula, the light pass
    in `shaders/bake.wgsl` stores the shadows of all stars in a 96³ texture.
-2. **Bake:** `shaders/bake.wgsl` ray-marches the gas in small tiles into a preview cube, a large cube
-   and a screen-sized target. Where the GPU has timestamps, a timer keeps this within **GPU time** (4 ms
-   for each frame by default). When the bake is done, it costs nothing.
-3. **Sky:** `shaders/sky.wgsl` runs each frame. It blends the best texture that is ready, adds glow,
-   maps lines to colours, and draws the stars. A planet for scale is optional, and off by default.
+2. **Camera in motion** (`shaders/flow.wgsl`): each frame ray-marches a small image of the current view
+   and adds it to the picture so far, as games do for clouds. Old pixels that do not agree with the
+   new image are corrected, so fast motion can make the gas softer, but cannot bend it.
+3. **Camera at rest** (`shaders/bake.wgsl`): small tiles build a picture with 32 samples for each pixel
+   of the screen. When it is done, it costs nothing.
+4. **Sky:** `shaders/sky.wgsl` runs each frame. It adds glow, maps lines to colours, and draws the stars.
+   Dark dust hides the stars behind it. A planet for scale is optional, and off by default.
+
+Where the GPU has timestamps, a timer keeps the work near **GPU time** (6 ms for each frame by default).
+Elsewhere, the renderer aims at 60 frames per second.
+
+## Flight
+
+Fly with W A S D, and with Q and E for down and up, or tick **Drift past the nebula**. The gas has a
+radius of about 2 units, and the ship stays within about 1 to 2 units of the start.
 
 ## In a game
 
-`src/gpu.rs` needs wgpu (here from eframe) but no user interface: call `set_params`, then `advance` and
-`draw` each frame. The camera can turn freely. It cannot fly through the gas: the nebula is infinitely
-far away.
+`src/gpu.rs` needs wgpu (here from eframe) but no user interface. Call `set_params` once for each nebula
+and `set_screen_size` for each window size. Then call `advance`, `set_sky` and `draw` for each frame.
 
 ## Skybox files
 

@@ -172,14 +172,17 @@ impl Params {
         }
     }
 
-    /// Direction from the camera to each hot star, and the power of the star.
-    pub fn visible_lights(&self) -> impl Iterator<Item = ([f32; 3], f32)> + '_ {
+    /// Direction from the camera to each hot star, and the power of the star. `eye` is the
+    /// distance of the camera from the start position.
+    pub fn visible_lights(&self, eye: [f32; 3]) -> impl Iterator<Item = ([f32; 3], f32)> + '_ {
         let camera = self.scene[2];
 
-        self.lights
-            .iter()
-            .filter(|l| l[3] > 0.0)
-            .map(move |l| (normalize([l[0], l[1], l[2] - camera]), l[3]))
+        self.lights.iter().filter(|l| l[3] > 0.0).map(move |l| {
+            (
+                normalize([l[0] - eye[0], l[1] - eye[1], l[2] - camera - eye[2]]),
+                l[3],
+            )
+        })
     }
 }
 

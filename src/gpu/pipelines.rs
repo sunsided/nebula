@@ -226,19 +226,22 @@ pub fn fullscreen_pipeline(
     })
 }
 
-/// Binds the sky uniform and the textures of the preview, full and screen targets.
+/// Binds the sky uniform, both pictures of the moving camera, the picture at rest, and the lines
+/// of both glow cubes.
 pub fn sky_group(
     device: &wgpu::Device,
     pipeline: &wgpu::RenderPipeline,
     uniform: &wgpu::Buffer,
-    targets: [&Target; 3],
+    pictures: [&Target; 3],
+    glows: [&Target; 2],
 ) -> wgpu::BindGroup {
     let sampler = linear_sampler(device, wgpu::AddressMode::ClampToEdge);
     let mut resources = vec![
         uniform.as_entire_binding(),
         wgpu::BindingResource::Sampler(&sampler),
     ];
-    let views = targets.into_iter().flat_map(|t| &t.sampled);
+    let views = pictures.into_iter().flat_map(|t| &t.sampled);
+    let views = views.chain(glows.into_iter().map(|t| &t.sampled[0]));
     resources.extend(views.map(wgpu::BindingResource::TextureView));
 
     group(device, &pipeline.get_bind_group_layout(0), resources)
