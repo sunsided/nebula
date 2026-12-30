@@ -1,0 +1,46 @@
+[package]
+name = "nebula"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Procedural false-colour space nebulae, baked into a skybox on the GPU"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+eframe   = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+log      = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+env_logger          = "0.11"
+# The default track is wgpu 30, the same as eframe.
+miniscreenshot-wgpu = "0.4"
+pollster            = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+web-sys              = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Window"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_docs_in_private_items = "warn"
+mod_module_files = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# The browser build is size-bound, not speed-bound.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+# Shader edits rebuild only this crate; the dependencies stay fast.
+[profile.dev.package."*"]
+opt-level = 2

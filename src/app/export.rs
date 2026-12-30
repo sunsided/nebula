@@ -1,0 +1,130 @@
+//! Saves images to disk. The work runs on its own thread, so the window stays usable.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+
+use eframe::egui::{Button, RichText, Ui};
+use eframe::egui_wgpu::RenderState;
+
+use crate::camera::Basis;
+use crate::look::Look;
+use crate::offline::Studio;
+use crate::recipe::Recipe;
+use crate::theme::MUTED;
+
+/// Directory for single images, below the current directory.
+const SHOT_DIR: &str = "screenshots";
+
+/// What to save.
+#[derive(Clone, Copy)]
+enum Task {
+    /// The six cube faces, with this edge length.
+    Skybox(u32),
+    /// The view on the screen, without the panel.
+    View(Basis, [u32; 2]),
+}
+
+/// The state of the export.
+#[derive(Default)]
+pub struct Export {
+    /// Set for the one frame in which a button was pressed.
+    asked: Option<Task>,
+    /// The thread that writes the files. Returns a message for the user.
+    worker: Option<JoinHandle<String>>,
+    /// The result of the last export.
+    message: String,
+}
+
+impl Export {
+    /// Shows the buttons and the last result. `view` is what the screen shows, with its size.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        recipe: &Recipe,
+        look: &Look,
+        cube_size: u32,
+        view: (Basis, [u32; 2]),
+    ) {
+        if let Some(worker) = self.worker.take_if(|w| w.is_finished()) {
+            self.message = worker
+                .join()
+                .unwrap_or_else(|_| "The export failed.".to_owned());
+        }
+
+        let busy = self.worker.is_some();
+        ui.horizontal(|ui| {
+            let dir = folder(recipe, look);
+            let hint = format!(
+                "Six PNG faces of {cube_size} × {cube_size}, to {}",
+                dir.display()
+            );
+            if ui
+                .add_enabled(!busy, Button::new("Export skybox"))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.asked = Some(Task::Skybox(cube_size));
+            }
+            let hint = format!("This view at full quality, to {SHOT_DIR}");
+            if ui
+                .add_enabled(!busy, Button::new("Save view"))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.asked = Some(Task::View(view.0, view.1));
+            }
+            if busy {
+                ui.spinner();
+            }
+        });
+        if !self.message.is_empty() {
+            ui.label(RichText::new(&self.message).small().color(MUTED));
+        }
+    }
+
+    /// Starts the worker if a button was pressed.
+    pub fn start_if_asked(&mut self, gpu: &RenderState, recipe: &Recipe, look: &Look) {
+        let Some(task) = self.asked.take() else {
+            return;
+        };
+
+        self.message.clear();
+        let mut studio = Studio::on(&gpu.device, &gpu.queue);
+        let (recipe, look) = (*recipe, *look);
+        self.worker = Some(std::thread::spawn(move || {
+            match save(&mut studio, task, &recipe, &look) {
+                Ok(path) => format!("Saved to {}", path.display()),
+                Err(error) => format!("The export failed: {error}"),
+            }
+        }));
+    }
+}
+
+/// Does the work and returns the path of the result.
+fn save(
+    studio: &mut Studio,
+    task: Task,
+    recipe: &Recipe,
+    look: &Look,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    match task {
+        Task::Skybox(size) => {
+            let dir = folder(recipe, look);
+            studio.export(recipe, look, size, &dir)?;
+            Ok(dir)
+        }
+        Task::View(view, size) => {
+            let image = studio.shoot(recipe, look, view, size)?;
+            Ok(image.save_in_dir_timestamped(SHOT_DIR)?)
+        }
+    }
+}
+
+/// The directory for a skybox, below the current directory.
+fn folder(recipe: &Recipe, look: &Look) -> PathBuf {
+    let palette = crate::palette::PALETTES[look.palette].name;
+    let name = format!("{}-{}-{palette}", recipe.kind.name(), recipe.seed);
+
+    PathBuf::from("skybox").join(name.to_lowercase())
+}
