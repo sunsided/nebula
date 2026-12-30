@@ -26,8 +26,10 @@ const PANEL_WIDTH: f32 = 296.0;
 
 /// The state of the window.
 pub struct App {
-    /// The nebula.
+    /// The nebula in the panel.
     recipe: Recipe,
+    /// The nebula on the screen. Follows `recipe` when no control is held.
+    shown: Recipe,
     /// Colours and stars.
     look: Look,
     /// What the screen shows now.
@@ -95,6 +97,7 @@ impl App {
 
         Ok(Self {
             recipe,
+            shown: recipe,
             look: Look {
                 palette: recipe.kind.palette(),
                 ..Look::default()
@@ -142,8 +145,8 @@ impl App {
         }
     }
 
-    /// Reads mouse and keyboard, and moves the camera.
-    fn control(&mut self, ui: &mut Ui, area: egui::Rect) {
+    /// Reads mouse and keyboard, and moves the camera. Returns true while the mouse holds the sky.
+    fn control(&mut self, ui: &mut Ui, area: egui::Rect) -> bool {
         let response = ui.interact(
             area,
             ui.scope_id().with("sky"),
@@ -172,6 +175,8 @@ impl App {
                 self.panel = !self.panel;
             }
         }
+
+        response.is_pointer_button_down_on()
     }
 
     /// Flies the ship: W A S D, Q and E for down and up, or the drift.
@@ -197,16 +202,12 @@ impl App {
 
         let (sin, cos) = self.camera.yaw.sin_cos();
         let [side, up, ahead] = wish.map(|w| w * self.speed);
-        let climb = self.camera.pitch.sin();
+        let [x, y, z] = self.camera.basis(1.0).forward.map(|c| c * ahead);
         // The drift follows the X axis. Manual flight follows the view.
         let wanted = if self.drift {
             [side, up, -ahead]
         } else {
-            [
-                side * cos + ahead * sin,
-                up + ahead * climb,
-                side * sin - ahead * cos,
-            ]
+            [side * cos + x, up + y, side * sin + z]
         };
         // The ship is heavy: it speeds up and slows down gently.
         let blend = 1.0 - (-dt * 2.0).exp();
@@ -293,7 +294,7 @@ impl App {
             ctx.request_repaint();
         }
 
-        let mut sky = self.look.sky(&self.recipe, pose.eye);
+        let mut sky = self.look.sky(&self.shown, pose.eye);
         sky.set_view(pose, size);
         sky.lens[0] = 1.0;
         sky.frame[0] = area.left() * scale;
@@ -575,8 +576,7 @@ impl eframe::App for App {
         };
         let area = ui.max_rect();
         let ctx = ui.ctx().clone();
-        let before = self.recipe;
-        self.control(ui, area);
+        let looking = self.control(ui, area);
         if self.panel {
             self.panel(&ctx, area);
         } else {
@@ -596,7 +596,10 @@ impl eframe::App for App {
 
         let mut egui_renderer = gpu.renderer.write();
         if let Some(renderer) = egui_renderer.callback_resources.get_mut::<Renderer>() {
-            if self.recipe != before {
+            // A new nebula costs far more than one frame, so a slider applies when it is released.
+            let held = !looking && ctx.input(|i| i.pointer.any_down());
+            if self.recipe != self.shown && !held {
+                self.shown = self.recipe;
                 renderer.set_params(&self.recipe.params());
             }
             self.render(ui, area, renderer);

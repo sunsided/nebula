@@ -11,6 +11,11 @@ pub const FEATURES: wgpu::Features =
 
 /// Frame time in seconds that is too long for 60 frames per second, with room for jitter.
 const LATE_FRAME: f32 = 0.022;
+/// The same for a screen with 30 frames per second.
+const LATE_SLOW_FRAME: f32 = 0.045;
+/// Number of frames in a row that prove a wrong guess about the screen. The small image of the flow
+/// needs about half of them to shrink.
+const PATIENCE: u32 = 60;
 /// Bytes for two timestamps.
 const BYTES: u64 = 16;
 /// Limits for the number of tiles in one frame.
@@ -20,12 +25,22 @@ const TILES: std::ops::RangeInclusive<f32> = 1.0..=4000.0;
 pub struct Timer {
     /// `None` if the device has no timestamps.
     queries: Option<Queries>,
-    /// Tiles for the next frame.
-    tiles: f32,
+    /// Chooses the budget without timestamps.
+    pace: Pace,
     /// Peak GPU time of one tile in milliseconds. Fades slowly, never 0.
     cost: f32,
-    /// Growth of the budget for each frame in time. Only for GPUs without timestamps.
+}
+
+/// A budget that follows the frame time.
+struct Pace {
+    /// Tiles for the next frame.
+    tiles: f32,
+    /// Growth of the budget for each frame in time.
     rise: f32,
+    /// True if the screen shows only about 30 frames per second.
+    slow: bool,
+    /// Number of frames in a row that disagree with `slow`.
+    doubts: u32,
 }
 
 /// The objects for one measurement at a time.
@@ -68,9 +83,8 @@ impl Timer {
 
         Self {
             queries,
-            tiles: 4.0,
+            pace: Pace::new(),
             cost: 1.0,
-            rise: 1.1,
         }
     }
 
@@ -89,16 +103,10 @@ impl Timer {
             }
             limit / self.cost
         } else {
-            // After a late frame the limit is known, so the budget rises only slowly.
-            let late = frame > LATE_FRAME;
-            if late {
-                self.rise = 1.005;
-            }
-            self.tiles * if late { 0.7 } else { self.rise }
+            self.pace.next(frame)
         };
-        self.tiles = wanted.clamp(*TILES.start(), *TILES.end());
 
-        self.tiles as u32
+        wanted.clamp(*TILES.start(), *TILES.end()) as u32
     }
 
     /// Records the start time, if no other measurement is on its way.
@@ -121,6 +129,53 @@ impl Timer {
             });
             q.pending = Some(tiles);
         }
+    }
+}
+
+impl Pace {
+    /// Starts with a small budget.
+    fn new() -> Self {
+        Self {
+            tiles: 4.0,
+            rise: 1.1,
+            slow: false,
+            doubts: 0,
+        }
+    }
+
+    /// Tiles for this frame. `frame` is the last frame time in seconds.
+    ///
+    /// shortcut: a GPU that is late even with the least work also counts as a slow screen, and gets a
+    /// goal of 22 frames per second. Tell them apart when browsers report the refresh rate.
+    fn next(&mut self, frame: f32) -> f32 {
+        // If frames are late with the least work, the work is not the cause.
+        let doubt = if self.slow {
+            frame <= LATE_FRAME
+        } else {
+            frame > LATE_FRAME && self.tiles <= *TILES.start()
+        };
+        self.doubts = if doubt { self.doubts + 1 } else { 0 };
+        if self.doubts >= PATIENCE {
+            *self = Self {
+                slow: !self.slow,
+                ..Self::new()
+            };
+        }
+
+        // After a late frame the limit is known, so the budget rises only slowly.
+        let limit = if self.slow {
+            LATE_SLOW_FRAME
+        } else {
+            LATE_FRAME
+        };
+        let late = frame > limit;
+        if late {
+            self.rise = 1.005;
+        }
+        let wanted = self.tiles * if late { 0.7 } else { self.rise };
+        self.tiles = wanted.clamp(*TILES.start(), *TILES.end());
+
+        self.tiles
     }
 }
 
@@ -154,4 +209,42 @@ fn buffer(device: &wgpu::Device, usage: wgpu::BufferUsages) -> wgpu::Buffer {
         usage,
         mapped_at_creation: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pace;
+
+    /// The budget after `frames` frames on a screen that shows one frame in `refresh` seconds, with a
+    /// GPU that needs `cost` seconds for each tile.
+    fn settle(pace: &mut Pace, frames: u32, refresh: f32, cost: f32) -> f32 {
+        let mut tiles = 4.0;
+        for _ in 0..frames {
+            let frame = (tiles * cost / refresh).ceil() * refresh;
+            tiles = pace.next(frame);
+        }
+
+        tiles
+    }
+
+    /// A screen with 30 frames per second still gets its picture, and a faster one is found again.
+    #[test]
+    fn slow_screens_get_work() {
+        let mut pace = Pace::new();
+        assert!(settle(&mut pace, 300, 1.0 / 30.0, 1e-4) > 100.0);
+        assert!(pace.slow);
+
+        settle(&mut pace, 100, 1.0 / 60.0, 1e-7);
+        assert!(!pace.slow);
+    }
+
+    /// On a normal screen, the work stays near one refresh.
+    #[test]
+    fn normal_screens_stay_in_time() {
+        let mut pace = Pace::new();
+        let tiles = settle(&mut pace, 2000, 1.0 / 60.0, 1e-3);
+
+        assert!((8.0..18.0).contains(&tiles), "{tiles}");
+        assert!(!pace.slow);
+    }
 }

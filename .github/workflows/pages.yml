@@ -25,8 +25,14 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Install trunk
+        env:
+          VERSION: v0.22.3
+          SHA256: 755255661b7742c87dcf7f966d71c5b0b36cc45ab937305f3a5d297c46f5e797
         run: |
-          curl -sSfL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin
+          curl -sSfL -o trunk.tar.gz "https://github.com/trunk-rs/trunk/releases/download/$VERSION/trunk-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$SHA256  trunk.tar.gz" | sha256sum --check
+          tar -xzf trunk.tar.gz -C /usr/local/bin
+          rm trunk.tar.gz
       - name: Test
         run: cargo test --locked
       - name: Build

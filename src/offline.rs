@@ -57,23 +57,34 @@ impl Studio {
         }
     }
 
-    /// Renders one image of `size` pixels.
+    /// Renders one image of `size` pixels. `live` draws the star flares as on the screen. Without it,
+    /// they are fixed to the sky, so that cube faces agree.
     ///
     /// # Errors
     ///
-    /// Returns an error if the GPU fails.
+    /// Returns an error if the image is too large for the GPU, or if the GPU fails.
     pub fn shoot(
         &mut self,
         recipe: &Recipe,
         look: &Look,
         view: Pose,
         size: [u32; 2],
+        live: bool,
     ) -> Result<Screenshot, Box<dyn Error + Send + Sync>> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if size.iter().any(|&s| s > limit) {
+            let [width, height] = size;
+            return Err(
+                format!("{width}x{height} is too large: the limit is {limit} pixels").into(),
+            );
+        }
+
         self.renderer.set_params(&recipe.params());
         self.renderer.finish_view(view, size, self.samples)?;
 
         let mut sky = look.sky(recipe, view.eye);
         sky.set_view(view, size);
+        sky.lens[0] = f32::from(live);
         self.renderer.set_sky(sky);
 
         Ok(capture(&self.device, &self.queue, &self.draw(size))?)
@@ -94,7 +105,7 @@ impl Studio {
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         std::fs::create_dir_all(dir)?;
         for (face, name) in FACES.into_iter().zip(FACE_NAMES) {
-            let image = self.shoot(recipe, look, Pose { eye, basis: face }, [size, size])?;
+            let image = self.shoot(recipe, look, Pose { eye, basis: face }, [size, size], false)?;
             image.save(dir.join(format!("{name}.png")))?;
         }
 
@@ -172,15 +183,20 @@ impl Default for Job {
 ///
 /// # Errors
 ///
-/// Returns an error if there is no GPU or a file cannot be written.
+/// Returns an error if no kind matches, if there is no GPU or if a file cannot be written.
 #[expect(clippy::cast_precision_loss, reason = "image sizes are far below 2^24")]
 pub fn shots(dir: &Path, job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let kinds = Kind::ALL.map(|kind| (kind, kind.name().to_lowercase()));
+    if !kinds.iter().any(|(_, name)| name.contains(&job.only)) {
+        let names = kinds.map(|(_, name)| name).join(", ");
+        return Err(format!("No kind matches `{}`. The kinds are: {names}", job.only).into());
+    }
+
     std::fs::create_dir_all(dir)?;
     let mut studio = Studio::open()?;
     studio.samples = job.samples;
     let view = Camera::default().pose(job.size[0] as f32 / job.size[1] as f32);
-    for kind in Kind::ALL {
-        let name = kind.name().to_lowercase();
+    for (kind, name) in kinds {
         if !name.contains(&job.only) {
             continue;
         }
@@ -206,7 +222,7 @@ pub fn shots(dir: &Path, job: &Job) -> Result<(), Box<dyn Error + Send + Sync>> 
                 continue;
             }
 
-            let image = studio.shoot(&recipe, &look, view, job.size)?;
+            let image = studio.shoot(&recipe, &look, view, job.size, true)?;
             image.save(dir.join(format!("{name}-{seed}.png")))?;
         }
     }

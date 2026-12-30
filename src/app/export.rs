@@ -1,7 +1,7 @@
 //! Saves images to disk. The work runs on its own thread, so the window stays usable.
 
 use std::error::Error;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
 use eframe::egui::{Button, RichText, Ui};
@@ -110,12 +110,12 @@ fn save(
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     match task {
         Task::Skybox(size, eye) => {
-            let dir = folder(recipe, look);
+            let dir = unused(&folder(recipe, look));
             studio.export(recipe, look, size, eye, &dir)?;
             Ok(dir)
         }
         Task::View(view, size) => {
-            let image = studio.shoot(recipe, look, view, size)?;
+            let image = studio.shoot(recipe, look, view, size, true)?;
             Ok(image.save_in_dir_timestamped(SHOT_DIR)?)
         }
     }
@@ -127,4 +127,40 @@ fn folder(recipe: &Recipe, look: &Look) -> PathBuf {
     let name = format!("{}-{}-{palette}", recipe.kind.name(), recipe.seed);
 
     PathBuf::from("skybox").join(name.to_lowercase())
+}
+
+/// `dir`, or the first of `dir-2`, `dir-3` and so on that does not exist. The name does not hold the
+/// knobs and the position, so two different skyboxes can ask for the same directory.
+fn unused(dir: &Path) -> PathBuf {
+    let mut free = dir.to_owned();
+    let mut number = 2_u32;
+    while free.exists() {
+        let mut name = dir.as_os_str().to_owned();
+        name.push(format!("-{number}"));
+        free = name.into();
+        number += 1;
+    }
+
+    free
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unused;
+
+    /// An export never gets a directory that is already there.
+    #[test]
+    fn exports_do_not_overwrite() {
+        let root = std::env::temp_dir().join(format!("nebula-test-{}", std::process::id()));
+        let dir = root.join("pillars-1-hubble");
+        assert_eq!(unused(&dir), dir);
+
+        std::fs::create_dir_all(&dir).expect("the temporary directory is writable");
+        let second = root.join("pillars-1-hubble-2");
+        assert_eq!(unused(&dir), second);
+
+        std::fs::create_dir(&second).expect("the temporary directory is writable");
+        assert_eq!(unused(&dir), root.join("pillars-1-hubble-3"));
+        std::fs::remove_dir_all(&root).expect("the test made this directory");
+    }
 }

@@ -502,3 +502,28 @@ impl Renderer {
             .write_buffer(&self.views, offset, bytemuck::bytes_of(view));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use eframe::wgpu::naga::{front::wgsl, valid};
+
+    /// Every shader compiles. Without this, a mistake shows only when the app starts.
+    #[test]
+    fn shaders_are_valid() {
+        for (name, source) in [
+            ("bake", include_str!("../shaders/bake.wgsl")),
+            ("blur", include_str!("../shaders/blur.wgsl")),
+            ("flow", include_str!("../shaders/flow.wgsl")),
+            ("noise", include_str!("../shaders/noise.wgsl")),
+            ("sky", include_str!("../shaders/sky.wgsl")),
+        ] {
+            let module = wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+            let flags = valid::ValidationFlags::all();
+            let result =
+                valid::Validator::new(flags, valid::Capabilities::empty()).validate(&module);
+
+            assert!(result.is_ok(), "{name}: {result:?}");
+        }
+    }
+}
