@@ -1,7 +1,6 @@
 # Nebula
 
-A procedural generator for false-colour space nebulae. Every seed is a new sky, and every sky is a
-full skybox.
+A procedural generator for false-colour space nebulae.
 
 ![One nebula of each kind](docs/images/gallery.jpg)
 
